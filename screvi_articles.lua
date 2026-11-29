@@ -78,6 +78,14 @@ function Articles.identify(tracked, file)
     return file:match("%[screvi%-([%w%-]+)%]%.epub$")
 end
 
+--- Classify a failed request: "network", "account", "permanent" or "retry".
+local function failureState(code)
+    if not code then return "network" end
+    if code == 401 or code == 402 or code == 403 then return "account" end
+    if code >= 400 and code < 500 and code ~= 408 and code ~= 429 then return "permanent" end
+    return "retry"
+end
+
 --- Share the authenticated JSON transport, and translate public API errors.
 --- When `gone_id` is given, a 404 forgets that article.
 function Articles:request(method, path, body, operation, gone_id)
@@ -92,9 +100,13 @@ function Articles:request(method, path, body, operation, gone_id)
         if method == "GET" then
             return nil, _("This device's key can't read articles. Reconnect with Connect to Screvi, or paste a key with read access from app.screvi.com → Settings → API.")
         end
-        return nil, _("This device's key can't write article highlights or archive articles. Reconnect with Connect to Screvi, or paste a key with read and write access from app.screvi.com → Settings → API.")
+        local verb = path:match("/tags$") and _("tag") or method == "PATCH" and _("archive")
+        if verb then
+            return nil, T(_("This device's key can't %1 articles. Reconnect with Connect to Screvi, or paste a key with read and write access from app.screvi.com → Settings → API."), verb), "account"
+        end
+        return nil, _("This device's key can't write article highlights or archive articles. Reconnect with Connect to Screvi, or paste a key with read and write access from app.screvi.com → Settings → API."), "account"
     end
-    return nil, self.plugin:httpError(code, result)
+    return nil, self.plugin:httpError(code, result), failureState(code)
 end
 
 --- Fetch an article's highlights, forgetting it when Screvi no longer has it.
@@ -119,7 +131,7 @@ function Articles:list(operation)
             or type(result.pagination.has_more) ~= "boolean" then
             return nil, _("Screvi returned an invalid article list. Try again.")
         end
-        for _, article in ipairs(result.data) do
+        for _i, article in ipairs(result.data) do
             if type(article) ~= "table" or type(article.id) ~= "string" or not article.id:match("^[%w%-]+$") then
                 return nil, _("Screvi returned an invalid article list. Try again.")
             end
@@ -168,6 +180,7 @@ function Articles:content(id, operation)
             return gone()
         end
         if type(part) ~= "table" then return nil, _("Screvi returned invalid article content.") end
+        if part.parse_state == "failed" then return nil, T(_("Screvi couldn't read “%1”."), part.title or part.url or id), "failed" end
         if part.parse_state ~= "parsed" or type(part.content) ~= "string" then return nil, nil, "not_ready" end
         if part.content_offset ~= nil and tonumber(part.content_offset) ~= offset then
             return nil, _("Screvi returned incomplete article content.")
@@ -308,6 +321,7 @@ end
 function Articles:remove(id, snapshot)
     local item = self.tracked[id]
     if not item then return true end
+    if item.kept then return true end
     local file = item.file
     local closed_file = snapshot and snapshot.file
     if self.plugin.ui.document and self.plugin.ui.document.file == file and closed_file ~= file then return false end
@@ -348,11 +362,17 @@ end
 --- Archive after syncing, then remove. Never delete an open document during a download run.
 function Articles:finish(id, snapshot, operation)
     local item = self.tracked[id]
+    if item.kept then return true end
     local ok, err, state = self:syncBeforeRemoval(id, item, snapshot, operation)
     if not ok then return nil, err, state end
     local result
     result, err, state = self:request("PATCH", "/articles/" .. id, { home_status = "archive" }, operation, id)
     if not result then return nil, err, state end
+    if self.plugin.settings:readSetting("finished_action", "delete") == "keep" then
+        item.kept = true
+        self:save()
+        return true
+    end
     local removed, remove_error = self:remove(id, snapshot)
     if not removed and remove_error then return nil, remove_error end
     return true
@@ -376,15 +396,68 @@ local function unavailable(a)
     return isDeleted(a) or a.home_status == "archive" or a.status == "archived"
 end
 
+--- Stop tracking an article and purge its sidecar, leaving Screvi untouched.
+function Articles:release(id)
+    local item = self.tracked[id]
+    if not item then return end
+    local settings = DocSettings:open(item.file)
+    if settings.purge then settings:purge() end
+    self.tracked[id] = nil
+    self:save()
+end
+
+--- Tracked files the reader deleted. Files that moved within KOReader are followed instead,
+--- and nothing counts as deleted when its folder is missing (unmounted card, renamed folder)
+--- or when many files vanish at once.
+function Articles:deletedFiles()
+    local missing, count = {}, 0
+    for id, item in pairs(self.tracked) do
+        if not item.kept and not item.pending_file and lfs.attributes(item.file, "mode") == nil then
+            local moved
+            local ok, history = pcall(require, "readhistory")
+            for _i, entry in ipairs(ok and history.hist or {}) do
+                local path = entry.file
+                if type(path) == "string" and path:find("[screvi-" .. id .. "]", 1, true)
+                    and lfs.attributes(path, "mode") == "file" then moved = path; break end
+            end
+            local folder = item.file:match("^(.*)/[^/]*$")
+            if moved then
+                item.file = moved
+                self:save()
+            elseif folder and lfs.attributes(folder, "mode") == "directory" then
+                missing[id] = true
+                count = count + 1
+            end
+        end
+    end
+    if count > 3 then
+        logger.warn("Screvi: many downloaded articles are missing; not archiving them", count)
+        return {}
+    end
+    return missing
+end
+
+--- Archive an article whose file the reader deleted, then forget it whatever the finished setting.
+function Articles:archiveDeleted(id, operation)
+    local ok, why, state = self:syncBeforeRemoval(id, self.tracked[id], nil, operation)
+    if not ok then return nil, why, state end
+    local result
+    result, why, state = self:request("PATCH", "/articles/" .. id, { home_status = "archive" }, operation, id)
+    if not result then return nil, why, state end
+    self:release(id)
+    return true
+end
+
 --- Download and reconcile one complete tagged snapshot, isolating each article's failures.
 function Articles:runBody(counts)
+    counts.titles = counts.titles or { downloaded = {}, archived = {}, removed = {} }
     local list, err = self:list(counts)
     if not list then
         UIManager:show(InfoMessage:new{ text = err })
         return nil, err
     end
     local by_id, finished = {}, {}
-    for _, article in ipairs(list) do by_id[tostring(article.id)] = article end
+    for _i, article in ipairs(list) do by_id[tostring(article.id)] = article end
     local errors, seen_errors = {}, {}
     local function attempt(fn)
         local ok, result, why, state = pcall(fn)
@@ -402,32 +475,35 @@ function Articles:runBody(counts)
     local function showProgress(text)
         if progress then UIManager:close(progress) end
         progress = InfoMessage:new{ text = text }
+        self.progress = progress
         UIManager:show(progress)
         UIManager:forceRePaint()
     end
-    local function notReady(id)
-        counts.not_ready = counts.not_ready + 1
-        logger.dbg("Screvi: article not ready", id)
-        return true
-    end
+    local deleted_files = self:deletedFiles()
     local index, total = 0, 0
-    for _ in pairs(self.tracked) do total = total + 1 end
+    for _id in pairs(self.tracked) do total = total + 1 end
     for id, item in pairs(self.tracked) do
-        if counts.rate_limited then break end
+        if counts.rate_limited or counts.network_failed then break end
         index = index + 1
         showProgress(T(_("Syncing article %1 of %2…"), index, total))
         attempt(function()
+            if item.kept then return true end
             local remote = by_id[tostring(id)]
             if isDeleted(remote) then
                 self:forgetGone(id)
                 counts.gone = counts.gone + 1
                 return true
             end
-            if self:isFinished(item) and not (remote and unavailable(remote)) then
-                local ok, why, state = self:finish(id, nil, counts)
+            -- A downloaded file the reader deleted counts as finished: archive it so it stays gone.
+            local deleted = deleted_files[id] and remote and not unavailable(remote)
+            if deleted or (self:isFinished(item) and not (remote and unavailable(remote))) then
+                local ok, why, state
+                if deleted then ok, why, state = self:archiveDeleted(id, counts)
+                else ok, why, state = self:finish(id, nil, counts) end
                 if not ok then return nil, why, state end
                 finished[tostring(id)] = true
                 counts.archived = counts.archived + 1
+                counts.titles.archived[#counts.titles.archived + 1] = item.title or item.url or tostring(id)
             elseif (not remote and item.tag == self.tag) or (remote and unavailable(remote)) then
                 -- Even without pending highlights, distinguish deletion from an untagged article.
                 local check, why, state = self:fetchRemote(id, counts)
@@ -436,7 +512,7 @@ function Articles:runBody(counts)
                 ok, why, state = self:syncBeforeRemoval(id, item, nil, counts)
                 if not ok then return nil, why, state end
                 local removed, remove_error = self:remove(id)
-                if removed then counts.removed = counts.removed + 1
+                if removed then counts.removed = counts.removed + 1; counts.titles.removed[#counts.titles.removed + 1] = item.title or item.url or tostring(id)
                 elseif remove_error then return nil, remove_error end
             end
             return true
@@ -444,69 +520,108 @@ function Articles:runBody(counts)
         coroutine.yield() -- Reconciliation also performs network requests per item.
     end
     for i, article in ipairs(list) do
-        if counts.rate_limited then break end
+        if counts.rate_limited or counts.network_failed then break end
         showProgress(T(_("Downloading %1 of %2…"), i, #list))
         attempt(function()
-            local id = tostring(article.id)
-            if self.plugin.state.gone[id] or unavailable(article) or finished[id] then return true end
-            if article.parse_state ~= "parsed" then return notReady(id) end
-            local old_item
-            if self.tracked[id] then
-                if lfs.attributes(self.tracked[id].file, "mode") == "file" then return true end
-                -- Sync any surviving sidecar before replacing a missing owned file.
-                local ok, why, state = self:syncBeforeRemoval(id, self.tracked[id], nil, counts)
-                if not ok then return nil, why, state end
-                old_item = self.tracked[id]
-            end
-            local file = self:filename(article)
-            if lfs.attributes(file) then return true end
-            local full, why, state = self:content(id, counts)
-            if state == "not_ready" then return notReady(id) end
-            if not full then return nil, why, state end
-            if unavailable(full) then return true end
-            full.id = id
-            for k, v in pairs(article) do if full[k] == nil then full[k] = v end end
-            util.makePath(self.folder)
-            local ok
-            -- Flush ownership after packaging but before rename. A power loss leaves
-            -- a tracked .tmp file which the next controller safely recovers.
-            ok, why = Epub.build(full, file, nil, self.plugin.USER_AGENT, function(tmp)
-                self.tracked[id] = { file = file, pending_file = tmp, url = full.url, title = full.title, tag = self.tag }
-                self:save()
-            end)
-            if not ok then
-                self.tracked[id] = old_item
-                self:save()
-                return nil, why
-            end
-            self.tracked[id].pending_file = nil
-            self:save()
-            if old_item and old_item.file ~= file then
-                local settings = DocSettings:open(old_item.file)
-                if settings.purge then settings:purge() end
-            end
-            counts.downloaded = counts.downloaded + 1
-            return true
+            if finished[tostring(article.id)] then return true end
+            local ok, why, state = self:downloadOne(article, counts)
+            if state == "not_ready" then return true end
+            return ok, why, state
         end)
         coroutine.yield() -- Let input and the progress message repaint between articles.
     end
     if progress then UIManager:close(progress) end
-    local message = T(_("Downloaded %1, archived %2, removed %3, not ready %4, failed %5."), counts.downloaded, counts.archived, counts.removed, counts.not_ready, counts.failed)
-    message = message .. " " .. T(_("%1 no longer on Screvi (kept on device)."), counts.gone)
+    -- Only mention what happened, so a quiet run reads as one short line.
+    local parts = {}
+    local function add(n, text) if n > 0 then parts[#parts + 1] = T(text, n) end end
+    for _i, entry in ipairs({ { "downloaded", _("Downloaded %1.") }, { "archived", _("Archived %1.") }, { "removed", _("Removed %1.") } }) do
+        local n, titles = counts[entry[1]], counts.titles[entry[1]]
+        if n > 0 and n <= 3 and #titles == n then
+            local names = {}
+            for _j, title in ipairs(titles) do names[#names + 1] = "“" .. title .. "”" end
+            parts[#parts + 1] = T(entry[2], table.concat(names, ", "))
+        else add(n, entry[2]) end
+    end
+    add(counts.not_ready, _("%1 not ready yet."))
+    add(counts.failed, _("%1 failed."))
+    add(counts.gone, _("%1 no longer on Screvi (kept on device)."))
+    local message = #parts > 0 and table.concat(parts, " ") or _("No new articles.")
     if #errors > 0 then message = message .. "\n\n" .. table.concat(errors, "\n\n") end
     UIManager:show(InfoMessage:new{ text = message })
     return counts
 end
 
+local function notReady(counts)
+    counts.not_ready = counts.not_ready + 1
+    return nil, _("Screvi is still preparing this article. Try again in a minute."), "not_ready"
+end
+
+function Articles:downloadOne(article, counts)
+    local id = tostring(article.id)
+    if self.tracked[id] and self.tracked[id].kept then return true end
+    if self.plugin.state.gone[id] or unavailable(article) then return true end
+    if article.parse_state == "failed" then return nil, T(_("Screvi couldn't read “%1”."), article.title or article.url or id), "failed" end
+    if article.parse_state ~= "parsed" then return notReady(counts) end
+    local old_item
+    if self.tracked[id] then
+        if lfs.attributes(self.tracked[id].file, "mode") == "file" then return true end
+        -- Sync any surviving sidecar before replacing a missing owned file.
+        local ok, why, state = self:syncBeforeRemoval(id, self.tracked[id], nil, counts)
+        if not ok then return nil, why, state end
+        old_item = self.tracked[id]
+    end
+    local file = self:filename(article)
+    if lfs.attributes(file) then return true end
+    local full, why, state = self:content(id, counts)
+    if state == "not_ready" then return notReady(counts) end
+    if not full then return nil, why, state end
+    if unavailable(full) then return true end
+    full.id = id
+    for k, v in pairs(article) do if full[k] == nil then full[k] = v end end
+    util.makePath(self.folder)
+    local ok
+    -- Flush ownership after packaging but before rename. A power loss leaves
+    -- a tracked .tmp file which the next controller safely recovers.
+    ok, why = Epub.build(full, file, function(url)
+        counts.image_hosts = counts.image_hosts or {}
+        local host = url:match("^https?://([^/]+)")
+        if counts.network_failed or host and counts.image_hosts[host] then return nil end
+        local data, mime, kind = Epub.downloadImage(url, self.plugin.USER_AGENT)
+        if not data and host and kind == "network" then counts.image_hosts[host] = true end
+        return data, mime
+    end, self.plugin.USER_AGENT, function(tmp)
+        self.tracked[id] = { file = file, pending_file = tmp, url = full.url, title = full.title, tag = self.tag }
+        self:save()
+    end)
+    if not ok then
+        self.tracked[id] = old_item
+        self:save()
+        return nil, why
+    end
+    self.tracked[id].pending_file = nil
+    self:save()
+    if old_item and old_item.file ~= file then
+        local settings = DocSettings:open(old_item.file)
+        if settings.purge then settings:purge() end
+    end
+    counts.downloaded = counts.downloaded + 1
+    if counts.titles then counts.titles.downloaded[#counts.titles.downloaded + 1] = full.title or full.url or id end
+    return true
+end
+
 --- Continue on UI ticks so downloads do not monopolize the event loop.
 function Articles:run()
-    if self.running then return self.running end
+    if self.running then
+        UIManager:show(InfoMessage:new{ text = _("Already downloading articles…"), timeout = 3 })
+        return self.running
+    end
     local counts = { downloaded = 0, archived = 0, removed = 0, gone = 0, not_ready = 0, failed = 0 }
     self.running = counts
     local worker = coroutine.create(function() return self:runBody(counts) end)
     local function step()
         local ok, err = coroutine.resume(worker)
         if not ok then
+            if self.progress then UIManager:close(self.progress); self.progress = nil end
             logger.warn("Screvi: download failed", err)
             UIManager:show(InfoMessage:new{ text = _("Couldn't process articles. Try again.") })
         end
@@ -522,15 +637,20 @@ function Articles:run()
 end
 
 --- Close processing uses captured in-memory highlights, after document teardown.
-function Articles:onClose(snapshot)
+function Articles:onClose(snapshot, operation)
     if self.running then return end
-    local operation = {}
+    operation = operation or {}
     for id, item in pairs(self.tracked) do
-        if operation.rate_limited then break end
+        if operation.rate_limited or operation.network_failed then break end
         local ok, err = pcall(function()
-            if self:isFinished(item, snapshot) then
-                local done, why = self:finish(id, snapshot, operation)
-                if not done then logger.warn("Screvi: archive on close failed", why) end
+            if not item.kept and self:isFinished(item, snapshot) then
+                UIManager:show(InfoMessage:new{ text = _("Archiving article…"), timeout = 2 })
+                UIManager:forceRePaint()
+                local done, why, state = self:finish(id, snapshot, operation)
+                if not done then
+                    logger.warn("Screvi: archive on close failed", why)
+                    UIManager:show(InfoMessage:new{ text = (state == "network" or operation.network_failed) and _("Couldn't reach Screvi. The article will be archived the next time you download articles or sync.") or why, timeout = 5 })
+                end
             end
         end)
         if not ok then logger.warn("Screvi: archive on close failed", err) end

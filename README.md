@@ -8,6 +8,8 @@ Read Screvi articles and sync your [KOReader](https://koreader.rocks) highlights
 - Optional auto-sync when you close a book (only if Wi-Fi is already on).
 - Also shows up in KOReader's built-in Export highlights menu.
 
+Version **1.4.0**.
+
 ## Install
 
 1. Download `screvi-koreader.zip` from the [latest release](https://github.com/screvi/screvi-koreader-plugin/releases/latest) and unzip it. You get a folder called `screvi.koplugin`.
@@ -47,7 +49,9 @@ The plugin also adds **Screvi** to KOReader's built-in **Export highlights** men
 
 ## Articles
 
-Tag articles **koreader** in Screvi. In KOReader, choose **Tools → Screvi → Download articles**. Articles that are still being parsed wait for the next download.
+### Get articles on your device
+
+Tag an article **koreader** in the Screvi app or web: use **Tags** on the article page. Then choose **Tools → Screvi → Download articles** in KOReader. Articles still being prepared wait for the next download.
 
 | Download | Your articles | Read | Finish |
 |---|---|---|---|
@@ -57,13 +61,39 @@ Articles are saved as EPUBs in **Screvi** inside your KOReader home folder. Imag
 
 **Sync all books** also downloads articles by default. Turn off **Download articles with Sync all books** to download only when you choose to.
 
-Mark an article's book status **Finished** in KOReader. On the next download, the plugin sends its highlights, archives it on Screvi, then removes its local EPUB and sidecar. With auto-sync enabled and Wi-Fi already on, this also happens when you close the article. An open article stays on disk until it closes or a later download runs.
+### Browse articles
+
+**Browse articles** lists Inbox and Later. ✓ means the article is on this device. Choose **Download** or **Open**, or **Archive without reading**. Archiving sends local highlights first and follows your finished-article setting. **More…** opens the next page.
+
+| Browse | Download or archive | Save a link | When finished |
+|---|---|---|---|
+| <img src="docs/screenshots/articles-browse.png" width="190" alt="Browse articles showing the Screvi Inbox, with a check mark on articles already on the device"> | <img src="docs/screenshots/articles-browse-actions.png" width="190" alt="An Inbox article with Download and Archive without reading buttons"> | <img src="docs/screenshots/articles-save-link.png" width="190" alt="KOReader's link dialog with a Save to Screvi button"> | <img src="docs/screenshots/articles-finish-setting.png" width="190" alt="The When an article is finished setting with delete and keep options"> |
+
+### Save links
+
+Use **Save to Screvi** in the link dialog to save an HTTP or HTTPS link with your download tag. Offline, the message says: “Saved on this device. It will be sent the next time you download articles or sync.”
+
+### Finish an article
+
+Set KOReader's book status to **Finished** in the end-of-book menu or the long-press menu in the file browser. **When an article is finished** offers **Archive on Screvi and delete from device** (default) or **Archive on Screvi and keep on device**. Highlights are sent before archiving. Kept articles retain their EPUB and sidecar; later highlights still sync to the original article. An open article stays on disk until it closes or a later download runs.
+
+Deleting a downloaded article in KOReader's file browser counts as finishing it: on the next download the article is archived on Screvi, so it doesn't come back. KOReader deletes the article's highlights with the file, so sync first if you want to keep them. Moving an article inside KOReader is fine; the plugin follows it. If the download folder is missing (for example, a memory card that isn't mounted yet) or several articles disappear at once, nothing is archived. To read a deleted article again, save its link again with **Save to Screvi**, or move it back to your Inbox in Screvi; it downloads with the next download.
 
 If you remove the current download tag or archive an article on Screvi, the next download removes the plugin's local copy after sending any new highlights. Changing the download tag keeps earlier downloads until you finish them or switch back. If an article is deleted on Screvi, the plugin stops tracking and retrying it, and keeps its EPUB and notes on your device. Copies the plugin did not create are left alone.
 
 Article highlights link to the original Screvi article. Use **Sync current book**, **Sync all books** or auto-sync to send them. The built-in **Export highlights → Screvi** target skips article files because it does not share the plugin's sync history.
 
-Downloading needs a key with **read** access. Sending highlights and archiving need **write** access too. If your device's key lacks access, reconnect with **Connect to Screvi**, or paste a key with read and write access from **app.screvi.com → Settings → API**.
+### When things happen
+
+Everything waiting (highlights, saved links, finished articles) goes out the next time you download articles or sync; with auto-sync it also goes out when you close a book.
+
+### Network problems
+
+<img src="docs/screenshots/articles-blocked.png" width="190" align="right" alt="The message shown when the network blocks Screvi">
+
+If your network blocks api.screvi.com, try another network. Being connected to Wi-Fi does not guarantee that Screvi is reachable. If saving fails on a connected network, the message says: “Couldn't reach Screvi. The link is saved on this device and will be sent later.” Pending archives say: “Couldn't reach Screvi. The article will be archived the next time you download articles or sync.”
+
+Downloading needs a key with **read** access. Browse → Download, Save to Screvi, sending highlights and archiving need **write** access too. If your device's key lacks access, reconnect with **Connect to Screvi**, or paste a key with read and write access from **app.screvi.com → Settings → API**.
 
 ## How it works
 
