@@ -127,6 +127,7 @@ stub("ltn12", {
 })
 stub("socketutil", { set_timeout = function() end, reset_timeout = function() end, LARGE_BLOCK_TIMEOUT = 1, LARGE_TOTAL_TIMEOUT = 1 })
 stub("socket.http", { request = function(req)
+    if req.url:match("/articles%?per_page=1$") then return 1, 200, {}, "HTTP 200" end
     local preflight = req.method == "GET" and req.url:match("/api/v1/articles/[%w%-]+$") or req.method == "GET" and req.url:match("/api/v1/articles/[%w%-]+%?format=text&max_chars=1000$")
     table.insert(preflight and article_checks or http_log, req)
     local r = preflight and (table.remove(article_get_responses, 1) or { 200, '{"data":{"highlights":[]}}' }) or table.remove(http_responses, 1) or { 200, '{"results":{"newHighlights":0}}' }
@@ -139,8 +140,10 @@ end })
 stub("libs/libkoreader-lfs", { attributes = function(path, field)
     local f = io.open(path, "rb")
     if not f then return nil end
+    local _data, err = f:read(1)
     f:close()
-    return field == "mode" and "file" or { mode = "file" }
+    local mode = err and err:find("directory", 1, true) and "directory" or "file"
+    return field == "mode" and mode or { mode = mode }
 end })
 stub("util", {
     getSafeFilename = function(s) return s:gsub("[/\\:*?]", "_") end,
@@ -696,7 +699,7 @@ eq(settings_store.articles["download-id"].url, downloadable.url, "tracked URL sa
 local image_req = http_log[#http_log]
 eq(image_req.url, "https://example.com/pic.png", "image transport URL resolved")
 eq(image_req.headers["X-API-Key"], nil, "Screvi key never sent to image host")
-eq(image_req.headers["User-Agent"], "screvi-koreader/1.3.0", "image user agent version")
+eq(image_req.headers["User-Agent"], "screvi-koreader/1.4.0", "image user agent version")
 http_log = {}
 http_responses = { response(200, { data = { downloadable }, pagination = { has_more = false } }) }
 counts = ap.articles:run()
@@ -871,6 +874,7 @@ counts = ap.articles:run()
 eq(counts.gone, 1, "deleted tombstone counted")
 eq(counts.failed, 0, "deleted article is not a retryable failure")
 check(shown[#shown].text:find("1 no longer on Screvi (kept on device)", 1, true), "gone summary explains kept copy")
+check(not shown[#shown].text:find("Downloaded", 1, true), "summary leaves out zero counts")
 check(http_log[1].url:find("include_deleted=true", 1, true), "list includes deletion tombstones")
 check(sidecars[file], "tombstone keeps sidecar")
 os.remove(file)
@@ -1015,16 +1019,76 @@ local f = io.open(staged_path, "rb"); check(f ~= nil, "startup promotes tracked 
 eq(second.articles.tracked.pending.pending_file, nil, "recovered pending marker cleared")
 os.remove(staged_path)
 
--- A missing tracked file re-downloads under its new title and purges its old sidecar.
+-- A tracked file the reader deleted counts as finished: surviving highlights are sent,
+-- the article is archived on Screvi, its sidecar purged, and it is not downloaded again.
 ap = resetArticlePlugin()
 file = trackedArticle(ap, "rename", "reading"); os.remove(file)
 local renamed = { id = "rename", title = "New title", parse_state = "parsed", url = "https://example.com" }
-http_responses = { response(200, { data = { renamed }, pagination = { has_more = false } }), response(201, {}), response(200, { data = { content = "New", parse_state = "parsed" } }) }
+http_responses = { response(200, { data = { renamed }, pagination = { has_more = false } }), response(201, {}), response(200, { data = { home_status = "archive" } }) }
 counts = ap.articles:run()
-eq(counts.downloaded, 1, "missing tracked article re-downloaded")
-eq(sidecars[file], nil, "old filename sidecar purged")
-eq(ap.articles.tracked.rename.tag, "koreader", "new download records current tag")
-os.remove(ap.articles.tracked.rename.file)
+eq(counts.downloaded, 0, "deleted tracked article is not downloaded again")
+eq(counts.archived, 1, "deleted tracked article archived")
+local patched = false
+for _i, req in ipairs(http_log) do if req.method == "PATCH" and req.url:find("/articles/rename", 1, true) then patched = true end end
+check(patched, "deleted tracked article PATCHed to archive")
+eq(ap.articles.tracked.rename, nil, "deleted tracked article untracked")
+eq(sidecars[file], nil, "deleted article sidecar purged")
+
+-- A tracked file still being written (pending .tmp) is not treated as deleted.
+ap = resetArticlePlugin()
+file = trackedArticle(ap, "staged", "reading"); os.remove(file)
+ap.articles.tracked.staged.pending_file = file .. ".tmp"
+http_responses = { response(200, { data = { { id = "staged", title = "Staged", parse_state = "parsed" } }, pagination = { has_more = false } }) }
+counts = ap.articles:run()
+eq(counts.archived, 0, "pending download is not archived")
+
+-- Keep mode: a deleted file is still archived and forgotten, so it can download again later.
+ap = resetArticlePlugin(); settings_store.finished_action = "keep"
+file = trackedArticle(ap, "keepdel", "reading"); os.remove(file)
+http_responses = { response(200, { data = { { id = "keepdel", title = "Kept", parse_state = "parsed" } }, pagination = { has_more = false } }), response(201, {}), response(200, {}) }
+counts = ap.articles:run()
+eq(counts.archived, 1, "keep mode archives a deleted file")
+eq(ap.articles.tracked.keepdel, nil, "keep mode forgets a deleted file")
+settings_store.finished_action = nil
+
+-- A missing download folder (unmounted card, renamed folder) archives nothing.
+ap = resetArticlePlugin()
+ap.articles.tracked.unmounted = { file = temp_dir .. "/no-such-folder/a [screvi-unmounted].epub", title = "A", tag = ap.articles.tag }
+http_responses = { response(200, { data = { { id = "unmounted", title = "A", parse_state = "parsed" } }, pagination = { has_more = false } }) }
+counts = ap.articles:run()
+eq(counts.archived, 0, "missing folder never archives")
+check(ap.articles.tracked.unmounted ~= nil, "missing folder keeps tracking")
+
+-- Many files missing at once is treated as a storage problem, not deletions.
+ap = resetArticlePlugin()
+local listed = {}
+for i = 1, 4 do
+    local f = trackedArticle(ap, "bulk" .. i, "reading"); os.remove(f)
+    listed[#listed + 1] = { id = "bulk" .. i, title = "Bulk", parse_state = "parsed" }
+end
+http_responses = { response(200, { data = listed, pagination = { has_more = false } }) }
+counts = ap.articles:run()
+eq(counts.archived, 0, "mass disappearance archives nothing")
+
+-- A file moved inside KOReader is followed through reading history, not archived.
+ap = resetArticlePlugin()
+file = trackedArticle(ap, "moved", "reading"); os.remove(file)
+local moved_path = temp_dir .. "/elsewhere [screvi-moved].epub"
+local mf = assert(io.open(moved_path, "w")); mf:write("article"); mf:close()
+local hist = require("readhistory").hist
+hist[#hist + 1] = { file = moved_path }
+http_responses = { response(200, { data = { { id = "moved", title = "Moved", parse_state = "parsed" } }, pagination = { has_more = false } }) }
+counts = ap.articles:run()
+eq(counts.archived, 0, "moved file is not archived")
+eq(ap.articles.tracked.moved and ap.articles.tracked.moved.file, moved_path, "moved file is followed")
+table.remove(hist); os.remove(moved_path)
+
+-- Saving the link again after deleting the local copy asks for a fresh download.
+ap = resetArticlePlugin()
+file = trackedArticle(ap, "again", "reading"); os.remove(file)
+http_responses = { response(200, { data = { id = "again", duplicate = true } }), response(200, {}), response(200, { data = { id = "again", home_status = "inbox" } }) }
+check(ap:sendLink("https://example.com/again"), "re-save after delete succeeds")
+eq(ap.articles.tracked.again, nil, "re-save after delete releases tracking")
 
 -- The exporter checks custom tracked paths in memory without reopening settings.
 ap = resetArticlePlugin()
@@ -1281,6 +1345,452 @@ eq(builtHeader({ author = "Writer", site_name = " ", source_domain = "example.co
     '<h1>Header &amp; title</h1><div class="header"><p>Writer · example.com</p></div>', "blank site name falls back to domain")
 eq(builtHeader({ author = "Writer" }), '<h1>Header &amp; title</h1><div class="header"><p>Writer</p></div>', "author-only header has no separator")
 eq(builtHeader({ author = " ", saved_at = "bad-date" }), '<h1>Header &amp; title</h1><div class="header"></div>', "missing metadata has no empty paragraphs or raw date")
+
+-- Kept articles retain ownership and never enter cleanup again.
+ap = resetArticlePlugin()
+file = trackedArticle(ap, "keep-finished", "complete")
+ap.settings:saveSetting("finished_action", "keep")
+http_responses = { response(201, {}), response(200, {}) }
+check(ap.articles:finish("keep-finished"), "keep finish succeeds")
+check(ap.articles.tracked["keep-finished"].kept, "keep finish persists marker")
+check(sidecars[file] ~= nil, "keep finish retains sidecar")
+local before_requests = #http_log
+check(ap.articles:finish("keep-finished"), "kept finish is idempotent")
+eq(#http_log, before_requests, "kept finish never rearchives")
+check(ap.articles:remove("keep-finished"), "kept removal skipped")
+check(ap.articles.tracked["keep-finished"] ~= nil, "kept removal retains tracking")
+eq(require("screvi_articles").identify(ap.articles.tracked, file), "keep-finished", "kept highlights retain article routing")
+os.remove(file)
+ap.settings:saveSetting("finished_action", "delete")
+
+-- Persistent link queue and public article writes.
+ap = resetArticlePlugin()
+settings_store.save_queue = {}
+http_responses = { response(201, { data = { id = "saved" } }), response(200, {}) }
+ap:saveLink("https://example.com/new")
+eq(http_log[1].method, "POST", "save posts article")
+eq(#http_log, 1, "fresh save already has tag")
+check(shown[#shown].text:find("Saved to Screvi", 1, true), "save success notice")
+local requests = #http_log
+ap:saveLink("mailto:test@example.com")
+eq(#http_log, requests, "non HTTP ignored")
+online = false
+ap:saveLink("https://example.com/offline")
+ap:saveLink("https://example.com/offline")
+eq(#settings_store.save_queue, 1, "offline queue deduplicated")
+online = true
+http_responses = { response(409, { data = { id = "existing" } }), response(200, {}) }
+check(ap:flushSaveQueue(), "duplicate queue flush succeeds")
+eq(#settings_store.save_queue, 0, "accepted URL removed")
+ap:queueLink("https://example.com/one")
+ap:queueLink("https://example.com/two")
+http_responses = { response(201, {}), { nil } }
+check(not ap:flushSaveQueue(), "partial flush stops")
+eq(#settings_store.save_queue, 1, "failed URL retained")
+eq(settings_store.save_queue[1], "https://example.com/two", "remaining queue ordered")
+http_responses = { response(403, {}) }
+local accepted, why = ap:sendLink("https://example.com/forbidden")
+check(not accepted and why:find("Reconnect", 1, true), "save scope notice")
+ap.state.sync_running = true
+check(not ap:upload({}, false), "concurrent sync rejected")
+eq(shown[#shown].text, "Already syncing…", "concurrent sync notice")
+ap.state.sync_running = nil
+local transport = ap.requestJson
+ap.requestJson = function() return nil, {} end
+check(not ap:probe(), "probe failure stops")
+eq(shown[#shown].text, ap:networkMessage(), "probe network notice")
+local pairing, pairing_error = ap:startPairing()
+eq(pairing_error, ap:networkMessage(), "pairing network notice")
+ap.requestJson = transport
+settings_store.save_queue = {}
+
+-- Fix-round transport and queue regressions.
+ap = resetArticlePlugin()
+settings_store.save_queue = {}
+ap:queueLink("https://example.com/bad")
+ap:queueLink("https://example.com/good")
+http_responses = { response(400, {}), response(201, {}) }
+check(ap:flushSaveQueue(), "permanent queue error continues")
+eq(#settings_store.save_queue, 0, "permanent URL dropped")
+http_log = {}
+http_responses = { response(200, { data = { id = "duplicate", duplicate = true } }), response(200, {}) }
+check(ap:sendLink("https://example.com/duplicate"), "duplicate save succeeds")
+eq(http_log[2].url, "https://api.screvi.com/api/v1/articles/duplicate/tags", "duplicate applies tag")
+local ok, reason, kind = ap.articles:downloadOne({ id = "failed", parse_state = "failed" }, { not_ready = 0 })
+eq(kind, "failed", "failed parse is permanent failure")
+eq(reason, "Screvi couldn't read “failed”.", "failed parse wording names the article")
+-- Re-saving an archived article moves it back to the inbox so it downloads.
+http_log = {}
+http_responses = { response(200, { data = { id = "archived", duplicate = true } }), response(200, {}),
+    response(200, { data = { id = "archived", home_status = "archive" } }), response(200, {}) }
+check(ap:sendLink("https://example.com/archived"), "archived duplicate save succeeds")
+eq(http_log[4] and http_log[4].method, "PATCH", "archived duplicate is moved out of the archive")
+check(http_log[4] and type(http_log[4].source) == "string" and http_log[4].source:find('"inbox"', 1, true), "archived duplicate moved to inbox")
+http_log = {}
+http_responses = { response(200, { data = { id = "later", duplicate = true } }), response(200, {}),
+    response(200, { data = { id = "later", home_status = "later" } }) }
+check(ap:sendLink("https://example.com/later"), "later duplicate save succeeds")
+eq(#http_log, 3, "non-archived duplicate keeps its location")
+local socketutil = require("socketutil")
+local http = require("socket.http")
+local original_request, original_reset = http.request, socketutil.reset_timeout
+local resets = 0
+socketutil.reset_timeout = function() resets = resets + 1 end
+http.request = function() error("socket exception") end
+local operation = {}
+eq(ap:requestJson("GET", "https://example.com", nil, true, operation), nil, "JSON exception caught")
+check(operation.network_failed, "JSON exception stops shared operation")
+eq(resets, 1, "JSON exception resets timeout")
+check(not ap:probe(true), "silent probe catches exception")
+eq(resets, 2, "probe exception resets timeout")
+local data, mime, failure_kind = require("screvi_epub").downloadImage("https://example.com/image", "test")
+eq(failure_kind, "network", "image exception classified network")
+eq(resets, 3, "image exception resets timeout")
+http.request = function() return 1, 404, {} end
+data, mime, failure_kind = require("screvi_epub").downloadImage("https://example.com/image", "test")
+eq(failure_kind, "http", "404 does not poison image host")
+http.request, socketutil.reset_timeout = original_request, original_reset
+local original_pending = ap.pendingSources
+ap.pendingSources = function() error("upload exception") end
+check(not ap:upload({}, true), "upload catches exception")
+eq(ap.state.sync_running, nil, "upload exception clears running")
+ap.pendingSources = original_pending
+settings_store.save_queue = {}
+
+-- Browse regressions exercise the real menu callbacks and article controller.
+do
+    stub("ui/widget/menu", widget("menu"))
+    stub("ui/widget/buttondialog", widget("buttons"))
+    local manager = require("ui/uimanager")
+    local old_show, old_close = manager.show, manager.close
+    local trace = {}
+    manager.show = function(self, w) trace[#trace + 1] = "show:" .. (w.text or w.title or ""); old_show(self, w) end
+    manager.close = function(_, w) trace[#trace + 1] = "close:" .. (w.text or w.title or "") end
+    stub("apps/reader/readerui", { showReader = function(_, f) trace[#trace + 1] = "reader:" .. f end })
+    local function setup(rows, more)
+        ap = resetArticlePlugin()
+        ap.probe = function() return true end
+        ap.articles.tag = "browse-current-tag"
+        shown, trace = {}, {}
+        http_responses = { response(200, { data = rows, pagination = { has_more = more or false } }) }
+        ap:browseArticles()
+        return shown[#shown]
+    end
+    local function refresh(rows)
+        return response(200, { data = rows or {}, pagination = { has_more = false } })
+    end
+    local function click(menu, n, action)
+        local ok, err = pcall(menu.item_table[n].callback)
+        check(ok, "BUG Browse action callback opens dialog (main.lua:365/376): " .. tostring(err))
+        if not ok then return false end
+        local dialog = shown[#shown]
+        eq(dialog.kind, "buttons", "Browse opens action dialog")
+        dialog.buttons[action or 1][1].callback()
+    end
+    local row = { id = "browse-unique", title = "Browse title", site_name = " Site ", author = "Writer", parse_state = "parsed", url = "https://example.com/browse" }
+    local menu = setup({ row, { id = "plain", title = "Plain" }, { id = "author", title = "Author", author = " Writer " } }, true)
+    eq(menu.title, "Screvi: Inbox", "Browse defaults to Inbox")
+    check(http_log[1].url:find("home_status=inbox&page=1&per_page=20", 1, true), "Browse Inbox query and page size")
+    eq(menu.item_table[1].text, "Show Later", "Inbox switch label")
+    eq(menu.item_table[2].text, "Browse title — Site", "Browse site label")
+    eq(menu.item_table[3].text, "Plain", "Browse no trailing separator")
+    eq(menu.item_table[4].text, "Author — Writer", "Browse author fallback")
+    eq(menu.item_table[5].text, "More…", "Browse pagination row")
+    http_responses = { refresh() }; menu.item_table[5].callback()
+    check(http_log[2].url:find("home_status=inbox&page=2", 1, true), "Browse next page query")
+    http_responses = { refresh() }; menu.item_table[1].callback()
+    menu = shown[#shown]
+    eq(menu.title, "Screvi: Later", "Later title")
+    eq(menu.item_table[1].text, "Show Inbox", "Later switch label")
+    check(http_log[3].url:find("home_status=later&page=1", 1, true), "Later resets page")
+    http_responses = { refresh() }; menu.item_table[1].callback()
+    eq(shown[#shown].title, "Screvi: Inbox", "switch back Inbox")
+
+    menu = setup({ row })
+    local old_build = Epub.build
+    Epub.build = function(...) trace[#trace + 1] = "build"; return old_build(...) end
+    local old_flush = ap.flushSynced
+    ap.flushSynced = function(self, counts) trace[#trace + 1] = "flush"; eq(counts.downloaded, 1, "Browse flush downloaded count"); return old_flush(self, counts) end
+    http_responses = { response(200, {}), response(200, { data = { parse_state = "parsed", content = "<p>Browse content</p>" } }), refresh({ row }) }
+    if click(menu, 2) ~= false then
+    eq(http_log[2].method, "POST", "Browse tags before content")
+    check(http_log[2].url:find("/browse-unique/tags", 1, true), "Browse tag endpoint")
+    check(http_log[2].source:find("browse-current-tag", 1, true), "Browse current tag payload")
+    eq(http_log[3].method, "GET", "Browse fetches content second")
+    local owned = ap.articles.tracked[row.id]
+    check(owned ~= nil, "Browse tracks download")
+    if owned then
+        eq(owned.title, row.title, "Browse tracked title")
+        eq(owned.url, row.url, "Browse tracked url")
+        eq(owned.tag, ap.articles.tag, "Browse tracked tag")
+        eq(owned.pending_file, nil, "Browse clears pending file")
+        check(io.open(owned.file, "rb") ~= nil, "Browse builds EPUB")
+    end
+    eq(shown[#shown].item_table[2].text, "✓ Browse title — Site", "Browse refreshed device marker")
+    local positions = {}; for i, event in ipairs(trace) do positions[event] = i end
+    check(positions.build < positions.flush, "Browse build before flush")
+    check(positions["close:Downloading…"] ~= nil, "Browse closes progress")
+    check(positions.flush < positions["show:Downloaded article."], "Browse flush before result")
+    -- BUG expectation: requested result-before-progress-close ordering.
+    check(positions.flush < positions["close:Downloading…"] and positions["close:Downloading…"] < positions["show:Downloaded article."], "Browse closes progress after flush and before result")
+    local owned_file = owned and owned.file
+    Epub.build = old_build
+    if owned_file then os.remove(owned_file) end
+    end
+    Epub.build = old_build
+
+    for _, state in ipairs({ "queued", "fetching", "failed", "forbidden", "network", "exception" }) do
+        local item = { id = "browse-" .. state, title = state, parse_state = state == "queued" or state == "fetching" or state == "failed" and state or "parsed" }
+        if state == "queued" or state == "fetching" then item.parse_state = state end
+        menu = setup({ item })
+        local expected
+        if state == "forbidden" then http_responses = { response(403, {}), refresh({ item }) }; expected = "can't tag articles"
+        elseif state == "network" then http_responses = { { nil }, refresh({ item }) }; expected = "Couldn't reach Screvi"
+        elseif state == "exception" then
+            Epub.build = function() error("Browse packaging exception") end
+            http_responses = { response(200, {}), response(200, { data = { parse_state = "parsed", content = "text" } }), refresh({ item }) }
+            expected = "Couldn't download this article"
+        elseif state == "queued" or state == "fetching" then http_responses = { response(200, {}), refresh({ item }) }; expected = "still preparing"
+        else http_responses = { refresh({ item }) }; expected = state == "failed" and "Screvi couldn't read" or "still preparing" end
+        if click(menu, 2) ~= false then
+        local found, closed = false, false
+        for _, event in ipairs(trace) do if event:find(expected, 1, true) then found = true end; if event == "close:Downloading…" then closed = true end end
+        check(found, "Browse " .. state .. " message")
+        check(closed, "Browse " .. state .. " closes progress")
+        eq(ap.articles.tracked[item.id], nil, "Browse " .. state .. " not tracked")
+        if state ~= "exception" then eq(#http_log, (state == "forbidden" or state == "network" or state == "queued" or state == "fetching") and 3 or 2, "Browse " .. state .. " no content fetch") end
+        end
+        Epub.build = old_build
+    end
+    -- Open and archive through the actual dialog callbacks.
+    menu = setup({ row })
+    file = trackedArticle(ap, row.id, "reading")
+    http_responses = { refresh({ row }) }; menu.item_table[1].callback()
+    menu = shown[#shown]; trace = {}
+    click(menu, 2)
+    eq(trace[#trace - 1], "close:Screvi: Later", "Open closes menu before reader")
+    eq(trace[#trace], "reader:" .. file, "Open invokes ReaderUI")
+    os.remove(file)
+
+    menu = setup({ row })
+    file = trackedArticle(ap, row.id, "reading")
+    os.remove(file)
+    http_responses = { refresh({ row }) }; menu.item_table[1].callback(); menu = shown[#shown]
+    menu.item_table[2].callback()
+    local missing_dialog = shown[#shown]
+    -- BUG: missing tracked copies should explicitly offer Download.
+    eq(missing_dialog.buttons[1][1].text, "Download", "BUG main.lua:376 missing tracked file offers Download")
+    check(ap.articles.tracked[row.id] ~= nil, "Missing Open retains tracking before download")
+    http_responses = { response(200, {}), response(201, {}), response(200, { data = { parse_state = "parsed", content = "Replacement" } }), refresh({ row }) }
+    missing_dialog.buttons[1][1].callback()
+    check(ap.articles.tracked[row.id] ~= nil, "Missing Open replacement retains ownership")
+    local replacement = ap.articles.tracked[row.id]
+    local f = replacement and io.open(replacement.file, "rb")
+    check(f ~= nil, "Missing Open downloads replacement file"); if f then f:close() end
+    eq(http_log[4].method, "POST", "Missing Open syncs old highlights before replacement")
+    if replacement then os.remove(replacement.file) end
+
+    for _, policy in ipairs({ "delete", "keep" }) do
+        menu = setup({ row })
+        file = trackedArticle(ap, row.id, "reading")
+        settings_store.finished_action = policy
+        http_responses = { refresh({ row }) }; menu.item_table[1].callback(); menu = shown[#shown]
+        http_responses = { response(201, {}), response(200, {}), refresh() }
+        click(menu, 2, 2)
+        if policy == "delete" then
+            eq(shown[#shown].text, "Archive this article on Screvi and delete it from this device?", "Delete asks confirmation")
+            shown[#shown].ok_callback()
+        end
+        eq(shown[#shown].text, "Archived on Screvi.", "Archive success feedback")
+        eq(shown[#shown].timeout, 3, "Archive feedback timeout")
+        eq(http_log[#http_log - 1].method, "PATCH", "Browse archive PATCH after highlight sync")
+        check(http_log[#http_log - 1].source:find('"home_status":"archive"', 1, true), "Browse archive payload")
+        eq(http_log[#http_log - 2].method, "POST", "Browse archive uploads highlights first")
+        eq(#shown[#shown - 1].item_table, 2, "Browse archive shows empty row")
+        if policy == "delete" then
+            eq(io.open(file, "rb"), nil, "Browse delete removes file")
+            eq(sidecars[file], nil, "Browse delete purges sidecar")
+        else
+            check(ap.articles.tracked[row.id].kept, "Browse keep marks item")
+            local f = io.open(file, "rb"); check(f ~= nil, "Browse keep retains file"); if f then f:close() end
+        end
+        os.remove(file)
+    end
+    settings_store.finished_action = "delete"
+    for _, scenario in ipairs({ "plain", "403", "exception", "running" }) do
+        menu = setup({ row })
+        if scenario == "exception" then ap.articles.request = function() error("archive exception") end
+        elseif scenario == "running" then ap.articles.running = true end
+        http_responses = { response(scenario == "403" and 403 or 200, {}), refresh() }
+        click(menu, 2, 2)
+        local closed, notice = false, false
+        for _, e in ipairs(trace) do
+            if e == "close:Archiving…" then closed = true end
+            if e:find(scenario == "403" and "can't archive" or scenario == "running" and "Already downloading" or "Couldn't reach", 1, true) then notice = true end
+        end
+        if scenario == "running" then check(notice, "Archive refuses active download"); eq(#http_log, 1, "Active download prevents PATCH")
+        else check(closed, "Archive progress closed: " .. scenario) end
+        if scenario == "403" then check(notice, "Archive 403 explains permission") end
+    end
+    menu = setup({ row }); ap.articles.running = nil; ap.state.gone[row.id] = true
+    http_responses = { response(200, {}), response(200, { data = { parse_state = "parsed", content = "Body" } }), refresh({ row }) }
+    click(menu, 2)
+    eq(ap.state.gone[row.id], nil, "Browse successful tag clears gone")
+    check(ap.articles.tracked[row.id] ~= nil, "Browse gone article downloads")
+    if ap.articles.tracked[row.id] then os.remove(ap.articles.tracked[row.id].file) end
+    manager.show, manager.close = old_show, old_close
+end
+
+-- Queue status matrix and combined notices use real HTTP classification.
+do
+    for _, code in ipairs({401, 402, 403, 400, 404, 410, 422}) do
+        ap = resetArticlePlugin(); shown = {}; settings_store.save_queue = { "https://example.com/bad", "https://example.com/good" }
+        http_responses = { response(code, {}), response(201, {}) }
+        local ok = ap:flushSaveQueue()
+        local account = code == 401 or code == 402 or code == 403
+        eq(ok, not account, "Queue status outcome " .. code)
+        eq(#settings_store.save_queue, account and 2 or 0, "Queue retention " .. code)
+        eq(#shown, 1, "Queue one notice " .. code)
+        if account then eq(settings_store.save_queue[1], "https://example.com/bad", "Account error retains first URL") end
+    end
+    for _, code in ipairs({429, 500, 503}) do
+        ap = resetArticlePlugin(); settings_store.save_queue = {}; online = true
+        http_responses = { response(code, {}) }; ap:saveLink("https://example.com/retry")
+        eq(settings_store.save_queue[1], "https://example.com/retry", "Online retry queued " .. code)
+    end
+    ap = resetArticlePlugin(); shown = {}; settings_store.save_queue = { "https://example.com/duplicate", "https://example.com/bad", "https://example.com/good" }
+    http_responses = { response(409, { data = { id = "duplicate" } }), response(404, {}), response(422, {}), response(201, {}) }
+    check(ap:flushSaveQueue(), "Duplicate gone continues queue")
+    eq(#settings_store.save_queue, 0, "Duplicate gone and permanent errors dropped")
+    eq(#shown, 1, "Several failures combined notice")
+    check(shown[1].text:find("saved link", 1, true), "Duplicate gone saved-link notice")
+    check(not shown[1].text:find("kept on", 1, true), "Duplicate gone never kept-on-device notice")
+end
+
+-- A run with nothing to do says so in one short line.
+do
+    ap = resetArticlePlugin(); shown = {}
+    http_responses = { response(200, { data = {}, pagination = { has_more = false } }) }
+    ap.articles:run()
+    eq(shown[#shown] and shown[#shown].text, "No new articles.", "quiet run summary")
+end
+
+-- Review 3: account errors on a duplicate's tag call keep the queue.
+do
+    for _, code in ipairs({401, 402, 403}) do
+        ap = resetArticlePlugin(); shown = {}; settings_store.save_queue = { "https://example.com/dup", "https://example.com/next" }
+        http_responses = { response(200, { data = { id = "dup", duplicate = true } }), response(code, {}) }
+        eq(ap:flushSaveQueue(), false, "Duplicate tag account error stops flush " .. code)
+        eq(#settings_store.save_queue, 2, "Duplicate tag account error keeps queue " .. code)
+        eq(#shown, 1, "Duplicate tag account error one notice " .. code)
+    end
+end
+
+-- Review 3: a malformed list item reports the intended message instead of crashing.
+do
+    ap = resetArticlePlugin()
+    http_responses = { response(200, { data = { { id = 5 } }, pagination = { has_more = false } }) }
+    local ok, list, err = pcall(ap.articles.list, ap.articles, {})
+    check(ok, "Malformed article list does not throw")
+    eq(list, nil, "Malformed article list rejected")
+    check(type(err) == "string" and err:find("invalid article list", 1, true), "Malformed article list message")
+end
+
+-- Review 3: the offline close notice only appears for the finished article being closed.
+do
+    ap = resetArticlePlugin(); shown = {}; ap.auto_sync = true; online = true
+    ap.probe = function() return false end
+    ap.articles.isFinished = function() return true end
+    ap.getCurrentBook = function() return { article_id = "closing", file = temp_dir .. "/closing.epub", highlights = {} } end
+    ap:onCloseDocument()
+    while #ticks > 0 do table.remove(ticks, 1)() end
+    eq(#shown, 1, "Offline close of finished article shows notice")
+    check(shown[1] and shown[1].text:find("archived the next time you download articles or sync", 1, true), "Offline close notice text")
+    ap = resetArticlePlugin(); shown = {}; ap.auto_sync = true; online = true
+    ap.probe = function() return false end
+    ap.articles.tracked.other = { file = temp_dir .. "/other.epub", tag = "koreader" }
+    ap.articles.isFinished = function() return true end
+    ap.getCurrentBook = function() return { file = temp_dir .. "/book.epub", highlights = {} } end
+    ap:onCloseDocument()
+    while #ticks > 0 do table.remove(ticks, 1)() end
+    eq(#shown, 0, "Offline close of an ordinary book shows no article notice")
+end
+
+do
+    local net = require("ui/network/manager")
+    local old = net.runWhenConnected
+    local calls, ran = 0, 0
+    net.runWhenConnected = function(_, cb) calls = calls + 1; return cb() end
+    ap = resetArticlePlugin(); online = false
+    ap:whenConnected(function() ran = ran + 1 end)
+    eq(calls, 1, "Disconnected uses runWhenConnected")
+    online = true; ap:whenConnected(function() ran = ran + 1 end)
+    eq(calls, 1, "Connected bypasses wrapper"); eq(ran, 2, "Both connected callbacks run")
+    ap.getCurrentBook = function() return { highlights = {} } end
+    ap.pendingSources = function() return {} end
+    settings_store.save_queue = {}; online = false
+    ap:syncCurrentBook(); eq(calls, 1, "Empty current book never prompts Wi-Fi")
+    settings_store.save_queue = { "https://example.com/queued" }
+    ap:syncCurrentBook(); eq(calls, 2, "Current sync uses exactly one wrapper")
+    online = true
+    for _, method in ipairs({ "downloadArticles", "syncAllBooks" }) do
+        ap = resetArticlePlugin(); shown = {}
+        ap.getAllBooks = function() return {} end
+        local old_request = http.request
+        http.request = function() return nil, "blocked network" end
+        ap[method](ap)
+        http.request = old_request
+        local notices = 0
+        for _, w in ipairs(shown) do if w.text == ap:networkMessage() then notices = notices + 1 end end
+        eq(notices, 1, method .. " failed probe one network message")
+        eq(#http_log, 0, method .. " failed probe prevents list/flush/upload")
+    end
+    net.runWhenConnected = old; online = true; settings_store.save_queue = {}
+end
+
+do
+    local socketutil, http = require("socketutil"), require("socket.http")
+    local set, reset, sink, request = socketutil.set_timeout, socketutil.reset_timeout, socketutil.table_sink, http.request
+    local order = {}
+    socketutil.set_timeout = function(_, block, total) order[#order + 1] = "timeout"; eq(block, 5, "Image block timeout"); eq(total, 15, "Image total timeout") end
+    socketutil.table_sink = function(t) order[#order + 1] = "sink"; return function() return 1 end end
+    socketutil.reset_timeout = function() order[#order + 1] = "reset" end
+    http.request = function() error("image request exception") end
+    Epub.downloadImage("https://example.com/image", "test")
+    eq(table.concat(order, ","), "timeout,sink,reset", "Image timeout precedes sink and exception resets")
+    socketutil.set_timeout, socketutil.reset_timeout, socketutil.table_sink, http.request = set, reset, sink, request
+end
+
+-- Persona UX regression checks.
+do
+    local function source(path)
+        local f = assert(io.open(path, "rb")); local text = f:read("*a"); f:close(); return text
+    end
+    local main, articles, css, readme = source("main.lua"), source("screvi_articles.lua"), source("screvi_epub.lua"), source("README.md")
+    check(articles:find('text = _("Already downloading articles…"), timeout = 3', 1, true), "Running notice expires")
+    check(main:find('timeout = why == _("Already downloading articles…") and 3', 1, true), "Browse running notice expires")
+    check(main:find('It will download with your next article download.', 1, true), "Preparing article explains next download")
+    check(main:find('Saved on this device. It will be sent the next time you download articles or sync.', 1, true), "Offline save wording")
+    check(main:find("Couldn't reach Screvi. The link is saved on this device and will be sent later.", 1, true), "Connected failure save wording")
+    check(main:find('text = articleLabel(article, on_device)', 1, true), "Browse tick uses file existence")
+    check(main:find('No articles in Inbox.', 1, true) and main:find('No articles in Later.', 1, true), "Empty pages explain status")
+    check(main:find('select_enabled = false, dim = true', 1, true), "Empty page row is dimmed and not selectable")
+    check(main:find('on_device and not tracked.kept and', 1, true), "Kept copies skip the delete confirmation")
+    check(main:find("Screvi is busy right now. The link is saved on this device and will be sent later.", 1, true), "Busy save wording")
+    check(css:find('h1, h2, h3, h4, h5, h6, .header { text-align: left; } h1 { hyphens: none; }', 1, true), "Heading CSS keeps titles left aligned")
+    check(main:find('Applies when you mark an article Finished in KOReader (book status).', 1, true), "Finished setting help")
+    check(articles:find('table.concat(names, ", ")', 1, true) and articles:find('n <= 3', 1, true), "Summary names up to three articles")
+    for _i, heading in ipairs({ "Get articles on your device", "Browse articles", "Save links", "Finish an article", "When things happen", "Network problems" }) do
+        check(readme:find("### " .. heading, 1, true), "README subsection " .. heading)
+    end
+    ap = resetArticlePlugin(); shown = {}; online = true
+    local request = ap.requestJson
+    ap.requestJson = function() error("probe exception") end
+    check(not ap:probe(), "Probe exception returns false")
+    eq(shown[1].text, "Connecting to Screvi…", "Probe shows connecting feedback")
+    shown = {}; ap:probe(true); eq(#shown, 0, "Silent probe shows nothing")
+    ap.requestJson = request
+end
 
 print(string.format("%d passed, %d failed", passed, failures))
 assert(os.execute("rm -rf '" .. temp_dir:gsub("'", "'\\''") .. "'") == 0)

@@ -13,6 +13,7 @@ local md5 = require("ffi/sha2").md5
 local rapidjson = require("rapidjson")
 local T = require("ffi/util").template
 local _ = require("gettext")
+local lfs = require("libs/libkoreader-lfs")
 local Articles = require("screvi_articles")
 
 local Screvi = WidgetContainer:extend{
@@ -22,7 +23,7 @@ local Screvi = WidgetContainer:extend{
 
 local API_URL = "https://api.screvi.com/api/extension/import"
 local PAIRING_URL = "https://api.screvi.com/api/device-pairing"
-local USER_AGENT = "screvi-koreader/1.3.0"
+local USER_AGENT = "screvi-koreader/1.4.0"
 local SETTINGS_FILE = "screvi_settings.lua"
 local IMPORT_TYPE = "koreader"
 -- The server skips sources without an author, so never send an empty one.
@@ -36,6 +37,10 @@ local function trim(s)
     s = s:gsub("^%s+", ""):gsub("%s+$", "")
     if s == "" then return nil end
     return s
+end
+
+local function isWebLink(url)
+    return type(url) == "string" and url:match("^https?://") ~= nil
 end
 
 -- ---------------------------------------------------------------------------
@@ -76,6 +81,18 @@ function Screvi:init()
     Screvi.registerExporter()
     self:onDispatcherRegisterActions()
     self.ui.menu:registerToMainMenu(self)
+    if self.ui.link and self.ui.link.addToExternalLinkDialog then
+        self.ui.link:addToExternalLinkDialog("screvi", function(readerlink, url)
+            return {
+                text = _("Save to Screvi"),
+                show_in_dialog_func = isWebLink,
+                callback = function()
+                    UIManager:close(readerlink.external_link_dialog)
+                    self:saveLink(url)
+                end,
+            }
+        end)
+    end
 end
 
 function Screvi:onDispatcherRegisterActions()
@@ -131,8 +148,16 @@ function Screvi:onCloseDocument()
     end
     UIManager:nextTick(function()
         local sent_ok, err = pcall(function()
-            if book then self:upload({ book }, true) end
-            self.articles:onClose(book)
+            if not self:probe(true) then
+                if book and book.article_id and book.complete then
+                    UIManager:show(InfoMessage:new{ text = _("Couldn't reach Screvi. The article will be archived the next time you download articles or sync."), timeout = 5 })
+                end
+                return
+            end
+            local operation = {}
+            self:flushSaveQueue(true, operation)
+            if book then self:upload({ book }, true, operation) end
+            self.articles:onClose(book, operation)
         end)
         if not sent_ok then logger.warn("Screvi: auto-sync failed:", err) end
     end)
@@ -147,9 +172,18 @@ function Screvi:addToMainMenu(menu_items)
         text = _("Screvi"),
         sorting_hint = "tools",
         sub_item_table = {
+            { text = _("Browse articles"), callback = function() self:browseArticles() end },
             {
                 text = _("Download articles"), keep_menu_open = true,
                 callback = function() self:downloadArticles() end,
+            },
+            {
+                text = _("When an article is finished"),
+                help_text = _("Applies when you mark an article Finished in KOReader (book status). Highlights are sent and the article is archived on Screvi with the next download or sync, or when you close it if auto-sync is on."),
+                sub_item_table = {
+                    self:finishedActionItem(_("Archive on Screvi and delete from device"), "delete"),
+                    self:finishedActionItem(_("Archive on Screvi and keep on device"), "keep"),
+                },
             },
             {
                 text_func = function() return T(_("Download tag: %1"), self.articles.tag) end,
@@ -253,6 +287,18 @@ end
 -- ---------------------------------------------------------------------------
 
 --- Edit the tag used for article downloads.
+function Screvi:finishedActionItem(text, action)
+    return {
+        text = text,
+        radio = true,
+        checked_func = function() return self.settings:readSetting("finished_action", "delete") == action end,
+        callback = function()
+            self.settings:saveSetting("finished_action", action)
+            self.settings:flush()
+        end,
+    }
+end
+
 function Screvi:showDownloadTagDialog(menu)
     local dialog
     dialog = InputDialog:new{
@@ -298,7 +344,258 @@ end
 --- Manual downloads may ask KOReader to connect to Wi-Fi.
 function Screvi:downloadArticles()
     if not self:requireApiKey() then return end
-    NetworkMgr:runWhenOnline(function() self.articles:run() end)
+    self:whenConnected(function()
+        local operation = self:reachAndFlush()
+        if not operation then return end
+        self.articles:run()
+    end)
+end
+
+--- Probe Screvi and send queued links. Returns the shared operation, or nil when Screvi is unreachable.
+function Screvi:reachAndFlush()
+    if not self:probe() then return end
+    local operation = {}
+    self:flushSaveQueue(false, operation)
+    if operation.network_failed then return end
+    return operation
+end
+
+function Screvi:whenConnected(action)
+    if NetworkMgr:isConnected() then return action() end
+    return NetworkMgr:runWhenConnected(action)
+end
+
+function Screvi:networkMessage()
+    return _("Couldn't reach Screvi. This network may be blocking it. Try again on another network.")
+end
+
+function Screvi:probe(silent)
+    local progress
+    if not silent then
+        progress = InfoMessage:new{ text = _("Connecting to Screvi…") }
+        UIManager:show(progress)
+        UIManager:forceRePaint()
+    end
+    local success, code = pcall(self.requestJson, self, "GET", Articles.API_URL .. "/articles?per_page=1", nil, true, nil, 5, 8)
+    if progress then UIManager:close(progress) end
+    if not success then code = nil end
+    if code then return true end
+    if not silent then UIManager:show(InfoMessage:new{ text = self:networkMessage() }) end
+    return false
+end
+
+local function showProgress(text)
+    local progress = InfoMessage:new{ text = text }
+    UIManager:show(progress)
+    UIManager:forceRePaint()
+    return progress
+end
+
+--- Browse row: a ✓ for tracked articles, then the title and its site or author.
+local function articleLabel(article, tracked)
+    local source = trim(article.site_name) or trim(article.author)
+    return (tracked and "✓ " or "") .. (article.title or article.url or "") .. (source and (" — " .. source) or "")
+end
+
+function Screvi:browseArticles(status, page)
+    if not self:requireApiKey() then return end
+    self:whenConnected(function()
+        if not self:probe() then return end
+        status, page = status or "inbox", page or 1
+        local result, err = self.articles:request("GET", "/articles?home_status=" .. status .. "&page=" .. page .. "&per_page=20")
+        if not result then UIManager:show(InfoMessage:new{ text = err }); return end
+        local menu
+        local function close() UIManager:close(menu) end
+        local function refresh() close(); self:browseArticles(status, page) end
+        local items = {
+            { text = status == "inbox" and _("Show Later") or _("Show Inbox"), callback = function()
+                close(); self:browseArticles(status == "inbox" and "later" or "inbox", 1)
+            end },
+        }
+        for _i, article in ipairs(result.data or {}) do
+            local tracked = self.articles.tracked[tostring(article.id)]
+            local on_device = tracked and lfs.attributes(tracked.file, "mode") == "file"
+            items[#items + 1] = { text = articleLabel(article, on_device), callback = function()
+                self:showArticleActions(article, tracked, on_device, close, refresh)
+            end }
+        end
+        if #(result.data or {}) == 0 then
+            items[#items + 1] = { text = status == "inbox" and _("No articles in Inbox.") or _("No articles in Later."), select_enabled = false, dim = true }
+        end
+        if result.pagination and result.pagination.has_more then
+            items[#items + 1] = { text = _("More…"), callback = function() close(); self:browseArticles(status, page + 1) end }
+        end
+        menu = require("ui/widget/menu"):new{ title = status == "inbox" and _("Screvi: Inbox") or _("Screvi: Later"), item_table = items }
+        UIManager:show(menu)
+    end)
+end
+
+--- Open/Download and Archive buttons for one Browse row.
+function Screvi:showArticleActions(item, tracked, on_device, close, refresh)
+    local dialog
+    local function action(fn)
+        return function()
+            UIManager:close(dialog)
+            local ok, why = fn()
+            if not ok and why then UIManager:show(InfoMessage:new{ text = why, timeout = why == _("Already downloading articles…") and 3 or nil }) end
+        end
+    end
+    dialog = require("ui/widget/buttondialog"):new{ title = item.title, buttons = {
+        {{ text = on_device and _("Open") or _("Download"), callback = action(function()
+            if on_device then
+                close(); require("apps/reader/readerui"):showReader(tracked.file); return true
+            end
+            return self:browseDownload(item, tracked, refresh)
+        end) }},
+        {{ text = _("Archive without reading"), callback = action(function()
+            if on_device and not tracked.kept and self.settings:readSetting("finished_action", "delete") ~= "keep" then
+                UIManager:show(ConfirmBox:new{ text = _("Archive this article on Screvi and delete it from this device?"), ok_text = _("Archive"), cancel_text = _("Cancel"), ok_callback = action(function() return self:browseArchive(item, tracked, refresh) end) })
+                return true
+            end
+            return self:browseArchive(item, tracked, refresh)
+        end) }},
+    } }
+    UIManager:show(dialog)
+end
+
+--- Tag one article for download, then download it now.
+function Screvi:browseDownload(item, tracked, refresh)
+    if self.articles.running then return nil, _("Already downloading articles…") end
+    local progress = showProgress(_("Downloading…"))
+    local id = tostring(item.id)
+    local counts = { downloaded = 0, not_ready = 0 }
+    local success, ok, why, state = pcall(function()
+        if item.parse_state == "failed" then return nil, _("Screvi couldn't read this article."), "failed" end
+        local tagged, err, kind = self.articles:request("POST", "/articles/" .. id .. "/tags", { tags = { self.articles.tag } }, counts, id)
+        if not tagged then return nil, err, kind end
+        if item.parse_state ~= "parsed" then return nil, _("Screvi is still preparing this article. It will download with your next article download."), "not_ready" end
+        self.state.gone[id] = nil
+        -- A kept copy whose file was deleted can be downloaded again like any tracked article.
+        local current = self.articles.tracked[id]
+        if current and current.kept and lfs.attributes(current.file, "mode") ~= "file" then
+            current.kept = nil
+            self.articles:save()
+        end
+        return self.articles:downloadOne(item, counts)
+    end)
+    self:flushSynced(counts)
+    local message = not success and _("Couldn't download this article. Try again.")
+        or state == "gone" and _("This article is no longer on Screvi.")
+        or not ok and why
+        or counts.downloaded > 0 and _("Downloaded article.")
+        or _("This article is already on the device.")
+    UIManager:close(progress)
+    UIManager:show(InfoMessage:new{ text = message })
+    refresh()
+    return true
+end
+
+--- Archive one article without downloading it; a tracked copy goes through the finished flow.
+function Screvi:browseArchive(item, tracked, refresh)
+    if self.articles.running then return nil, _("Already downloading articles…") end
+    local progress = showProgress(_("Archiving…"))
+    local id = tostring(item.id)
+    local success, ok, why, state = pcall(function()
+        if tracked and not tracked.kept then return self.articles:finish(id) end
+        return self.articles:request("PATCH", "/articles/" .. id, { home_status = "archive" })
+    end)
+    UIManager:close(progress)
+    if not success then
+        logger.warn("Screvi: archive failed", ok)
+        return nil, _("Couldn't archive this article. Try again.")
+    end
+    if state == "gone" and not tracked then why = _("This article is no longer on Screvi.") end
+    if ok then
+        refresh()
+        UIManager:show(InfoMessage:new{ text = _("Archived on Screvi."), timeout = 3 })
+    end
+    return ok, why
+end
+
+function Screvi:queueLink(url)
+    local queue = self.settings:readSetting("save_queue", {})
+    for _i, saved in ipairs(queue) do if saved == url then return end end
+    queue[#queue + 1] = url
+    self.settings:saveSetting("save_queue", queue)
+    self.settings:flush()
+end
+
+function Screvi:sendLink(url, operation)
+    local code, result = self:requestJson("POST", Articles.API_URL .. "/articles",
+        { url = url, tags = { self.articles.tag } }, true, operation, 5, 8)
+    if not code then return nil, self:networkMessage(), "network" end
+    if (code >= 200 and code < 300) or code == 409 then
+        local article = result.data or result.article or result
+        if article.id and (article.duplicate == true or code == 409) then
+            local tagged, err, state = self.articles:request("POST", "/articles/" .. tostring(article.id) .. "/tags",
+                { tags = { self.articles.tag } }, operation)
+            if not tagged then
+                if state == "gone" then return nil, _("This saved link is no longer on Screvi."), "permanent" end
+                return nil, err, state
+            end
+            -- Saving an archived article again means "read it": archived articles never download.
+            local existing = self.articles:request("GET", "/articles/" .. tostring(article.id) .. "?format=text&max_chars=1", nil, operation)
+            if existing and type(existing.data) == "table" and existing.data.home_status == "archive" then
+                local moved, move_err, move_state = self.articles:request("PATCH", "/articles/" .. tostring(article.id), { home_status = "inbox" }, operation)
+                if not moved then return nil, move_err, move_state end
+            end
+            -- Saving again after deleting the local copy asks for a fresh download, not an archive.
+            local tracked = self.articles.tracked[tostring(article.id)]
+            if tracked and lfs.attributes(tracked.file, "mode") ~= "file" and not tracked.pending_file then
+                self.articles:release(tostring(article.id))
+            end
+        end
+        return true
+    end
+    if code == 403 then
+        return nil, _("This device's key can't save articles. Reconnect with Connect to Screvi, or paste a key with read and write access from app.screvi.com → Settings → API."), "account"
+    end
+    return nil, self:httpError(code, result), (code == 400 or code == 404 or code == 410 or code == 422) and "permanent" or (code == 401 or code == 402) and "account" or "retry"
+end
+
+--- sendLink, treating an exception as a network failure.
+function Screvi:trySendLink(url, operation)
+    local success, ok, err, state = pcall(self.sendLink, self, url, operation)
+    if not success then return nil, self:networkMessage(), "network" end
+    return ok, err, state
+end
+
+function Screvi:saveLink(url)
+    if not isWebLink(url) then return end
+    if not self:requireApiKey() then return end
+    local ok, err, state
+    local connected = NetworkMgr:isConnected()
+    if connected then
+        local progress = showProgress(_("Saving to Screvi…"))
+        ok, err, state = self:trySendLink(url, {})
+        UIManager:close(progress)
+    else state = "network" end
+    if state == "network" or state == "retry" then
+        self:queueLink(url)
+        err = not connected and _("Saved on this device. It will be sent the next time you download articles or sync.")
+            or state == "retry" and _("Screvi is busy right now. The link is saved on this device and will be sent later.")
+            or _("Couldn't reach Screvi. The link is saved on this device and will be sent later.")
+    end
+    UIManager:show(InfoMessage:new{ text = ok and _("Saved to Screvi. It downloads with your next article download.") or err })
+end
+
+function Screvi:flushSaveQueue(silent, operation)
+    operation = operation or {}
+    local queue = self.settings:readSetting("save_queue", {})
+    local errors = {}
+    local function notice()
+        if not silent and #errors > 0 then UIManager:show(InfoMessage:new{ text = table.concat(errors, "\n\n") }) end
+    end
+    while #queue > 0 do
+        local ok, err, state = self:trySendLink(queue[1], operation)
+        if not ok then errors[#errors + 1] = err end
+        if not ok and state ~= "permanent" then notice(); return false end
+        table.remove(queue, 1)
+        self.settings:saveSetting("save_queue", queue)
+        self.settings:flush()
+    end
+    notice()
+    return true
 end
 
 function Screvi:hasApiKey()
@@ -359,6 +656,7 @@ end
 --- Shared JSON transport. Always reset timeouts, even after a socket exception.
 --- A 429 marks `operation` rate-limited so batch loops stop.
 function Screvi:requestJson(method, url, body, authenticated, operation, block_timeout, total_timeout)
+    if operation and operation.network_failed then return nil, {} end
     local http = require("socket.http")
     local ltn12 = require("ltn12")
     local socketutil = require("socketutil")
@@ -373,10 +671,11 @@ function Screvi:requestJson(method, url, body, authenticated, operation, block_t
     socketutil:set_timeout(block_timeout or 10, total_timeout or 30)
     local ok, _, code = pcall(http.request, {
         url = url, method = method, headers = headers,
-        source = payload and ltn12.source.string(payload), sink = ltn12.sink.table(sink),
+        source = payload and ltn12.source.string(payload), sink = socketutil.table_sink and socketutil.table_sink(sink) or ltn12.sink.table(sink),
     })
     socketutil:reset_timeout()
     if not ok then logger.warn("Screvi: request failed", url) end
+    if operation and (not ok or type(code) ~= "number") then operation.network_failed = true end
     if code == 429 and operation then operation.rate_limited = true end
     local decoded_ok, decoded = pcall(rapidjson.decode, table.concat(sink))
     return ok and type(code) == "number" and code or nil,
@@ -408,7 +707,7 @@ function Screvi:startPairing()
     end
     logger.warn("Screvi: pairing start failed", code, body.error)
     if not code then
-        return nil, _("Couldn't reach Screvi. Check your connection and try again.")
+        return nil, self:networkMessage()
     elseif code == 429 then
         return nil, _("Too many attempts. Wait a few minutes and try again.")
     end
@@ -513,7 +812,7 @@ end
 
 --- Show a code, poll until it's approved, then keep the key. The person never types it.
 function Screvi:connect(touchmenu_instance)
-    NetworkMgr:runWhenOnline(function()
+    self:whenConnected(function()
         local pairing, err = self:startPairing()
         if not pairing then
             UIManager:show(InfoMessage:new{ text = err })
@@ -829,16 +1128,18 @@ function Screvi:syncCurrentBook()
         UIManager:show(InfoMessage:new{ text = _("No book is open."), timeout = 2 })
         return
     end
-    if #book.highlights == 0 then
-        UIManager:show(InfoMessage:new{ text = _("This book has no highlights."), timeout = 2 })
-        return
-    end
     local sources = self:pendingSources({ book })
-    if #sources == 0 then
-        UIManager:show(InfoMessage:new{ text = _("All highlights are already synced."), timeout = 2 })
-        return
+    local queued = #self.settings:readSetting("save_queue", {}) > 0
+    if #sources > 0 or queued then
+        self:whenConnected(function()
+            if not self:probe() then return end
+            if queued then self:flushSaveQueue() end
+            if #sources > 0 then self:upload(sources, false) end
+        end)
     end
-    NetworkMgr:runWhenOnline(function() self:upload(sources, false) end)
+    if #sources == 0 then
+        UIManager:show(InfoMessage:new{ text = #book.highlights == 0 and _("This book has no highlights.") or _("All highlights are already synced."), timeout = 2 })
+    end
 end
 
 function Screvi:syncAllBooks()
@@ -859,14 +1160,12 @@ function Screvi:syncAllBooks()
             timeout = 2,
         })
     end
-    if #sources == 0 and not self.download_with_sync then
-        showNothingToSync()
-        return
-    end
-    NetworkMgr:runWhenOnline(function()
+    self:whenConnected(function()
+        local operation = self:reachAndFlush()
+        if not operation then return end
         if #sources > 0 then
-            local _, operation = self:upload(sources, false)
-            if operation.rate_limited then return end
+            self:upload(sources, false, operation)
+            if operation.rate_limited or operation.network_failed then return end
         else
             showNothingToSync()
         end
@@ -880,11 +1179,10 @@ end
 
 --- Translate import and article API failures into messages.
 function Screvi:httpError(code, result)
+    if not code then return self:networkMessage() end
     local server_msg = type(result.message) == "string" and result.message
         or type(result.error) == "string" and result.error or nil
-    if not code then
-        return _("Couldn't reach Screvi. Check your connection and try again.")
-    elseif code == 401 then
+    if code == 401 then
         return _("Screvi rejected the API key. Check it in Screvi → API key.")
     elseif code == 402 or code == 403 and result.code == "subscription_required" then
         return server_msg or _("A Screvi subscription is required.")
@@ -919,15 +1217,33 @@ function Screvi:post(sources, operation)
     return nil, self:httpError(code, result)
 end
 
-function Screvi:upload(sources, silent)
-    local operation = {}
+function Screvi:upload(sources, silent, operation)
+    -- Only the call that started the sync may clear its flag.
+    local owner = not self.state.sync_running
+    local ok, result, counts = pcall(self.uploadBody, self, sources, silent, operation)
+    if owner then self.state.sync_running = nil end
+    if not ok then
+        logger.warn("Screvi: upload failed", result)
+        if not silent then UIManager:show(InfoMessage:new{ text = _("Couldn't sync highlights. Try again.") }) end
+        return false, operation or {}
+    end
+    return result, counts
+end
+
+function Screvi:uploadBody(sources, silent, operation)
+    if self.state.sync_running then
+        if not silent then UIManager:show(InfoMessage:new{ text = _("Already syncing…") }) end
+        return false, {}
+    end
+    self.state.sync_running = true
+    operation = operation or {}
     sources = self:pendingSources(sources)
     local books, sent, added, failed = {}, 0, 0, nil
     local function failure(err)
         if err then failed = failed and (failed .. "\n" .. err) or err end
     end
     for _, source in ipairs(sources) do
-        if operation.rate_limited then break end
+        if operation.rate_limited or operation.network_failed then break end
         if source.article_id then
             local ok, err, _, new = self.articles:upload(source, operation)
             added = added + (new or 0)
@@ -937,7 +1253,7 @@ function Screvi:upload(sources, silent)
     end
     local batches = Screvi.batchSources(books)
     for _, batch in ipairs(batches) do
-        if operation.rate_limited then break end
+        if operation.rate_limited or operation.network_failed then break end
         local result, err = self:post(batch, operation)
         if not result then
             failure(err)

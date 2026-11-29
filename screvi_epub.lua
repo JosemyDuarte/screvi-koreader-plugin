@@ -80,7 +80,7 @@ Epub.MAX_IMAGE_BYTES = 5 * 1024 * 1024
 function Epub.downloadImage(url, user_agent)
     local sink = {}
     local socketutil = require("socketutil")
-    socketutil:set_timeout(10, 30)
+    socketutil:set_timeout(5, 15)
     local target = socketutil.table_sink and socketutil.table_sink(sink) or require("ltn12").sink.table(sink)
     local bytes = 0
     local function limited(chunk, err)
@@ -95,7 +95,9 @@ function Epub.downloadImage(url, user_agent)
         headers = { ["User-Agent"] = user_agent },
     })
     socketutil:reset_timeout()
-    if not ok or code ~= 200 or bytes > Epub.MAX_IMAGE_BYTES then return nil end
+    if bytes > Epub.MAX_IMAGE_BYTES then return nil, nil, "oversize" end
+    if not ok or type(code) ~= "number" then return nil, nil, "network" end
+    if code ~= 200 then return nil, nil, "http" end
     return table.concat(sink), headers and (headers["content-type"] or headers["Content-Type"])
 end
 
@@ -307,7 +309,7 @@ function Epub.build(article, path, fetch, user_agent, before_rename)
         local manifest = table.concat(items)
         add("OEBPS/content.opf", '<?xml version="1.0" encoding="utf-8"?><package xmlns="http://www.idpf.org/2007/opf" xmlns:dc="http://purl.org/dc/elements/1.1/" version="2.0" unique-identifier="bookid"><metadata><dc:title>' .. esc(title) .. '</dc:title><dc:creator>' .. esc(article.author) .. '</dc:creator><dc:source>' .. esc(article.url) .. '</dc:source><dc:identifier id="bookid">' .. esc(article.id) .. '</dc:identifier><dc:language>' .. esc(article.language or "en") .. '</dc:language>' .. (cover and '<meta name="cover" content="' .. cover.id .. '"/>' or "") .. '</metadata><manifest>' .. manifest .. '</manifest><spine toc="ncx"><itemref idref="content"/></spine></package>')
         add("OEBPS/toc.ncx", '<?xml version="1.0"?><ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1"><head><meta name="dtb:uid" content="' .. esc(article.id) .. '"/></head><docTitle><text>' .. esc(title) .. '</text></docTitle><navMap><navPoint id="article" playOrder="1"><navLabel><text>' .. esc(title) .. '</text></navLabel><content src="content.xhtml"/></navPoint></navMap></ncx>')
-        add("OEBPS/content.xhtml", '<?xml version="1.0" encoding="utf-8"?><html xmlns="http://www.w3.org/1999/xhtml"><head><title>' .. esc(title) .. '</title><style type="text/css">.header p { text-indent: 0; margin: 0; font-size: small; } .caption { font-size: small; text-align: center; } img { max-width: 100%; }</style></head><body>' .. header .. body .. '</body></html>')
+        add("OEBPS/content.xhtml", '<?xml version="1.0" encoding="utf-8"?><html xmlns="http://www.w3.org/1999/xhtml"><head><title>' .. esc(title) .. '</title><style type="text/css">h1, h2, h3, h4, h5, h6, .header { text-align: left; } h1 { hyphens: none; } .header p { text-indent: 0; margin: 0; font-size: small; } .caption { font-size: small; text-align: center; } img { max-width: 100%; }</style></head><body>' .. header .. body .. '</body></html>')
         writer:close()
         if before_rename then before_rename(tmp) end
         assert(os.rename(tmp, path))
